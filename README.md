@@ -124,6 +124,55 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 Each user's files and chat are scoped to their account. The application stores file data and user data in MongoDB Atlas; Redis is used for background processing.
 
+## How it works
+
+The app is split into a Next.js frontend and a NestJS API. The frontend calls same-origin Next.js API routes, which proxy requests to the backend. The backend validates requests, authenticates users, and accesses MongoDB Atlas. Docker Compose runs the API and Redis; Atlas and the AI providers remain external services.
+
+### Sign-in and data boundaries
+
+- Signup and login validate credentials, hash passwords with bcrypt, and issue a signed JWT in an HTTP-only cookie.
+- The frontend proxy keeps the token in an HTTP-only cookie and forwards it to protected API routes. Browser JavaScript does not need to read the token.
+- File metadata, user accounts, messages, extracted PDF chunks, and embeddings are stored in MongoDB. PDF bytes are stored in MongoDB GridFS.
+- File and chat queries are scoped to the authenticated user's ID.
+
+### PDF upload and chat flow
+
+1. The API checks that an upload is a PDF, enforces a 20 MB maximum by default, and stores the PDF in GridFS.
+2. The API adds a job to BullMQ. Redis holds the queue so parsing and embedding do not have to finish during the upload request. The worker retries failed jobs up to three times.
+3. The worker extracts text from the PDF, splits it into overlapping text chunks, and creates embeddings through Voyage AI. The default chunk size is 1,800 characters with 200 characters of overlap; embeddings use Voyage's `voyage-4` model with 1,024 dimensions.
+4. When a user asks a question, the API embeds that question, searches Atlas Vector Search for up to six matching chunks belonging to that user, and sends the excerpts and question to OpenAI for an answer with source filenames.
+5. The user question and generated answer are saved in MongoDB and returned to the frontend.
+
+Chat history is saved and displayed, but previous turns are not currently passed into the model when generating a new answer. Each answer is based on the latest question and its retrieved PDF excerpts.
+
+## Decisions and trade-offs
+
+- **MongoDB Atlas instead of a locally managed database:** Atlas provides the database and vector search used by this prototype, reducing local setup. The trade-off is that running the app still requires a reachable Atlas account, credentials, network access, and a correctly configured vector index.
+- **Redis and BullMQ for PDF jobs:** Processing happens asynchronously and can retry transient failures, so a slow PDF or AI provider does not hold the upload request open. This adds a Redis dependency and means the API and Redis must both be available for indexing.
+- **Voyage AI for embeddings and OpenAI for answer generation:** These are separate provider integrations so the embedding and chat-generation models can be selected independently. This means the document text and question excerpts are sent to external AI services and both services incur usage costs.
+- **Simple overlapping character chunks:** This keeps ingestion straightforward and preserves some context across chunk boundaries. It does not understand document layout, page structure, tables, or semantic section boundaries, so retrieval quality can vary.
+- **Next.js server-side API proxy and HTTP-only cookies:** This keeps the session token out of browser JavaScript and gives the browser a same-origin API surface. It adds a proxy hop and means frontend and API origin/configuration must agree.
+- **Docker Compose for the backend and Redis, not Atlas or AI providers:** This makes local API/queue setup repeatable without asking each developer to install MongoDB or Redis. External services still need credentials and internet access.
+- **A small, focused feature set:** The implementation prioritizes signup/login, PDF upload, background indexing, and document-grounded chat over broader account and collaboration features.
+
+## Not built (intentionally out of scope)
+
+- **OCR for scanned/image-only PDFs:** The current parser extracts embedded text. OCR needs a separate service or processing pipeline and introduces additional accuracy, latency, and cost considerations. Scanned PDFs may produce no usable text.
+- **Team workspaces, sharing, and roles:** The current ownership model is per user. Collaboration requires explicit sharing rules and authorization boundaries, so it was left out rather than exposing documents accidentally.
+- **Password recovery, email verification, and MFA:** These require email delivery, recovery/identity workflows, and additional operational controls. The current authentication is a minimal prototype flow, not a complete account-security product.
+- **Billing, quotas, and organization-level usage controls:** AI, database, and storage costs are usage-dependent. These controls need product and pricing requirements that are not defined here.
+- **Web search, citations to external sites, or general-purpose chat:** Answers are intentionally limited to the user's indexed PDFs and cite uploaded filenames. Other sources would change the product's trust and provenance model.
+- **Production deployment and operations:** There is no production infrastructure definition, managed-secret setup, centralized monitoring/alerting, backup/restore runbook, or automated scaling configuration in this repository. Local Docker Compose is a development setup, not a production deployment plan.
+
+## Biggest product risks
+
+1. **Privacy and handling of sensitive documents:** Uploaded PDFs are stored in the configured MongoDB Atlas database, and extracted passages are sent to Voyage AI for embeddings and OpenAI for answer generation. Confirm provider terms, data retention, access controls, region, and customer consent before using real or regulated data. Never use development credentials for client production data.
+2. **Answer quality and trust:** Vector search can retrieve incomplete or irrelevant passages, and generated answers can still be wrong despite instructions to stay grounded. Users should verify important answers against the cited source documents. There is no formal evaluation suite or confidence/quality gate described in this prototype.
+3. **Authentication and abuse protections need production review:** Password hashing and HTTP-only cookies are implemented, but the project does not provide a complete production account-security posture such as MFA, recovery/verification flows, rate limiting, or a documented security assessment. Review cookie, CSRF, CORS, secret rotation, and deployment settings before exposing the service publicly.
+4. **Availability and recovery:** The API depends on Atlas, Redis, Voyage AI, and OpenAI. Provider outages, quota limits, network restrictions, or a misconfigured Atlas index can block uploads, indexing, or chat. Production use needs tested backups, recovery procedures, monitoring, and clear handling of stuck/failed jobs.
+5. **PDF compatibility and resource use:** Text extraction may fail on scanned, malformed, encrypted, or layout-heavy PDFs. Uploads are buffered in memory and currently limited to 20 MB; larger concurrent uploads can increase memory pressure. OCR, file-scanning, and load testing have not been implemented.
+6. **Operating cost and abuse:** Each indexed chunk and chat request can incur storage or third-party API costs. The prototype does not include user quotas, budget alerts, or application-level request limits, so public exposure without those controls could lead to unexpected spend.
+
 ## Stop and restart
 
 - Stop the frontend with **Ctrl+C** in its terminal.
